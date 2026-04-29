@@ -18,7 +18,7 @@ swift -module-cache-path /tmp/bgclick-swift-module-cache scripts/macos-click.swi
 swift -module-cache-path /tmp/bgclick-swift-module-cache scripts/macos-click.swift bgclick --pid 1234 --window 56789 --x 500 --y 300
 ```
 
-Coordinate convention: pass global macOS screen coordinates as used by CoreGraphics mouse events. For normal visible-screen clicks, use the `click` command first. Use `bgclick` only when a target PID and `CGWindowID` are known.
+Coordinate convention: pass global macOS screen coordinates as used by CoreGraphics mouse events. For normal visible-screen clicks, use the `click` command first. Use `bgclick` only when a target PID and `CGWindowID` are known. `bgclick` automatically converts the screen point to a window-local point from the target window bounds; pass `--local-x/--local-y` only when you need to override that computed point.
 
 ## Direct Screen Clicks
 
@@ -61,6 +61,7 @@ The implementation follows the public-API pattern:
 - Extract `NSEvent.cgEvent`.
 - Set `kCGMouseEventButtonNumber`, field `7` subtype value `3`, field `91`, and field `92`.
 - Set screen location.
+- Resolve the target window bounds and compute window-local location unless `--local-x/--local-y` are provided.
 - Resolve private `CGEventSetWindowLocation` with `dlsym` and set window-local location.
 - Set `CGEventFlags.maskCommand` when the target app is backgrounded.
 - Post with `CGEvent.postToPid(_:)`.

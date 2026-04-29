@@ -43,7 +43,9 @@ func usage() -> String {
     Notes:
       - Coordinates are global CoreGraphics screen coordinates.
       - click posts to .cghidEventTap.
-      - bgclick posts to the target PID and uses CGEventSetWindowLocation when available.
+      - bgclick posts to the target PID and auto-computes window-local coordinates
+        from WINDOW_ID bounds unless --local-x/--local-y are provided.
+      - bgclick uses CGEventSetWindowLocation when available.
       - Accessibility permission is required for synthetic input.
     """
 }
@@ -173,6 +175,43 @@ func listWindows(pid filterPID: pid_t?) throws {
     }
 }
 
+func windowBounds(windowID: Int) throws -> CGRect {
+    guard windowID >= 0 && windowID <= Int(UInt32.max) else {
+        throw ToolError.usage("Invalid window ID")
+    }
+
+    guard let info = CGWindowListCopyWindowInfo(.optionIncludingWindow, CGWindowID(windowID)) as? [[String: Any]],
+          let item = info.first else {
+        throw ToolError.runtime("Could not read bounds for window \(windowID)")
+    }
+
+    guard let boundsDict = item[kCGWindowBounds as String] as? NSDictionary else {
+        throw ToolError.runtime("Window \(windowID) has no bounds")
+    }
+
+    var bounds = CGRect.zero
+    guard CGRectMakeWithDictionaryRepresentation(boundsDict, &bounds) else {
+        throw ToolError.runtime("Could not parse bounds for window \(windowID)")
+    }
+    return bounds
+}
+
+func resolveWindowLocalPoint(config: Config, screenPoint: CGPoint) throws -> CGPoint {
+    if let localX = config.localX, let localY = config.localY {
+        return CGPoint(x: localX, y: localY)
+    }
+
+    guard let windowID = config.windowID else {
+        throw ToolError.usage("bgclick requires --window\n\n\(usage())")
+    }
+
+    let bounds = try windowBounds(windowID: windowID)
+    return CGPoint(
+        x: config.localX ?? (screenPoint.x - bounds.origin.x),
+        y: config.localY ?? (screenPoint.y - bounds.origin.y)
+    )
+}
+
 func postDirectClick(_ config: Config) throws {
     let point = try requirePoint(config)
     let button = try mouseButton(config.button)
@@ -232,7 +271,7 @@ func nsEventType(for eventType: CGEventType) -> NSEvent.EventType {
 
 func makeBackgroundEvent(config: Config, type: CGEventType, clickState: Int) throws -> CGEvent {
     let screenPoint = try requirePoint(config)
-    let localPoint = CGPoint(x: config.localX ?? screenPoint.x, y: config.localY ?? screenPoint.y)
+    let localPoint = try resolveWindowLocalPoint(config: config, screenPoint: screenPoint)
     let button = try mouseButton(config.button)
     guard let pid = config.pid, let windowID = config.windowID else {
         throw ToolError.usage("bgclick requires --pid and --window\n\n\(usage())")
@@ -275,19 +314,23 @@ func postBackgroundClick(_ config: Config) throws {
     guard let pid = config.pid else {
         throw ToolError.usage("bgclick requires --pid\n\n\(usage())")
     }
+    let point = try requirePoint(config)
+    let local = try resolveWindowLocalPoint(config: config, screenPoint: point)
+    var eventConfig = config
+    eventConfig.localX = local.x
+    eventConfig.localY = local.y
+
     let button = try mouseButton(config.button)
     let types = eventTypes(for: button)
 
     if config.dryRun {
-        let point = try requirePoint(config)
-        let local = CGPoint(x: config.localX ?? point.x, y: config.localY ?? point.y)
         print("dry-run bgclick pid=\(pid) window=\(config.windowID ?? 0) point=\(point) local=\(local) button=\(config.button) count=\(config.count)")
         return
     }
 
     for clickIndex in 1...config.count {
-        let down = try makeBackgroundEvent(config: config, type: types.down, clickState: clickIndex)
-        let up = try makeBackgroundEvent(config: config, type: types.up, clickState: clickIndex)
+        let down = try makeBackgroundEvent(config: eventConfig, type: types.down, clickState: clickIndex)
+        let up = try makeBackgroundEvent(config: eventConfig, type: types.up, clickState: clickIndex)
         down.postToPid(pid)
         up.postToPid(pid)
 
