@@ -1,0 +1,4 @@
+interface:
+  display_name: "Background Click"
+  short_description: "Reverse-engineer and reproduce macOS background mouse clicks."
+  default_prompt: "Use this skill to inspect a macOS app's background-click behavior or to synthesize a macOS mouse click from coordinates, PID, and window metadata."
