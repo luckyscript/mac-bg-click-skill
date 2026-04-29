@@ -16,9 +16,15 @@ swift -module-cache-path /tmp/bgclick-swift-module-cache scripts/macos-click.swi
 swift -module-cache-path /tmp/bgclick-swift-module-cache scripts/macos-click.swift click --x 500 --y 300
 swift -module-cache-path /tmp/bgclick-swift-module-cache scripts/macos-click.swift click --x 500 --y 300 --button right --count 2
 swift -module-cache-path /tmp/bgclick-swift-module-cache scripts/macos-click.swift bgclick --pid 1234 --window 56789 --x 500 --y 300
+swift -module-cache-path /tmp/bgclick-swift-module-cache scripts/macos-click.swift axclick --pid 1234 --x 500 --y 300
 ```
 
 Coordinate convention: pass global macOS screen coordinates as used by CoreGraphics mouse events. For normal visible-screen clicks, use the `click` command first. Use `bgclick` only when a target PID and `CGWindowID` are known. `bgclick` automatically converts the screen point to a window-local point from the target window bounds; pass `--local-x/--local-y` only when you need to override that computed point.
+
+If `bgclick` posts successfully but the target app does not respond, try `axclick`.
+Some Chromium/CEF apps ignore `CGEvent.postToPid` background events but expose an
+Accessibility action for the element under the requested point. `axclick` requires
+Accessibility permission for the helper process that runs the Swift script.
 
 ## Direct Screen Clicks
 
@@ -35,6 +41,10 @@ Use `--dry-run` before sending real events:
 ```bash
 swift -module-cache-path /tmp/bgclick-swift-module-cache scripts/macos-click.swift click --x 500 --y 300 --dry-run
 ```
+
+The `click` command warps the system cursor to the target point before posting the
+click by default. Use `--no-warp` if you need the previous no-cursor-move behavior.
+Use `--press-duration <seconds>` when an app ignores zero-duration down/up pairs.
 
 ## Window Discovery
 
@@ -67,6 +77,20 @@ The implementation follows the public-API pattern:
 - Post with `CGEvent.postToPid(_:)`.
 
 If the target does not receive the click, verify Accessibility permission, Screen Recording permission if the workflow enumerates windows, target PID/window freshness, and whether the target view accepts synthetic events.
+
+## Accessibility Clicks
+
+Run:
+
+```bash
+swift -module-cache-path /tmp/bgclick-swift-module-cache scripts/macos-click.swift axclick --pid <pid> --x <screen-x> --y <screen-y>
+```
+
+`axclick` uses Accessibility hit-testing in the target process and performs
+`AXPress` on the element at the point. It is a pragmatic fallback for apps that
+ignore background `CGEvent.postToPid` clicks. If macOS reports that Accessibility
+permission is required, grant permission to the terminal, host app, or Swift
+helper process shown in System Settings, then rerun the command.
 
 ## Reverse Engineering Workflow
 

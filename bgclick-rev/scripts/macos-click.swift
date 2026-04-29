@@ -1,6 +1,7 @@
 #!/usr/bin/env swift
 
 import AppKit
+import ApplicationServices
 import CoreGraphics
 import Foundation
 
@@ -15,6 +16,10 @@ struct Config {
     var button = "left"
     var count = 1
     var interval = 0.06
+    var pressDuration = 0.03
+    var noWarp = false
+    var noCursor = false
+    var cursorDuration = 0.35
     var dryRun = false
     var noBackgroundFlag = false
 }
@@ -37,8 +42,10 @@ func usage() -> String {
 
     Commands:
       windows [--pid PID]
-      click   --x X --y Y [--button left|right|other] [--count N] [--interval SEC] [--dry-run]
-      bgclick --pid PID --window WINDOW_ID --x X --y Y [--local-x X --local-y Y] [--button left|right|other] [--count N] [--dry-run] [--no-background-flag]
+      click   --x X --y Y [--button left|right|other] [--count N] [--interval SEC] [--press-duration SEC] [--dry-run] [--no-warp]
+      bgclick --pid PID --window WINDOW_ID --x X --y Y [--local-x X --local-y Y] [--button left|right|other] [--count N] [--interval SEC] [--press-duration SEC] [--dry-run] [--no-background-flag] [--no-cursor]
+      axclick --pid PID --x X --y Y [--dry-run] [--no-cursor]
+      smartclick --pid PID --window WINDOW_ID --x X --y Y [--dry-run] [--no-cursor]
 
     Notes:
       - Coordinates are global CoreGraphics screen coordinates.
@@ -46,6 +53,8 @@ func usage() -> String {
       - bgclick posts to the target PID and auto-computes window-local coordinates
         from WINDOW_ID bounds unless --local-x/--local-y are provided.
       - bgclick uses CGEventSetWindowLocation when available.
+      - axclick uses Accessibility hit-testing and AXPress on the target process.
+      - smartclick shows a small cursor marker and tries axclick before bgclick.
       - Accessibility permission is required for synthetic input.
     """
 }
@@ -103,6 +112,20 @@ func parseArgs(_ args: [String]) throws -> Config {
                 throw ToolError.usage("Invalid interval")
             }
             config.interval = value
+        case "--press-duration":
+            guard let value = Double(try requireValue(key)), value >= 0 else {
+                throw ToolError.usage("Invalid press duration")
+            }
+            config.pressDuration = value
+        case "--no-warp":
+            config.noWarp = true
+        case "--no-cursor":
+            config.noCursor = true
+        case "--cursor-duration":
+            guard let value = Double(try requireValue(key)), value >= 0 else {
+                throw ToolError.usage("Invalid cursor duration")
+            }
+            config.cursorDuration = value
         case "--dry-run":
             config.dryRun = true
         case "--no-background-flag":
@@ -175,6 +198,169 @@ func listWindows(pid filterPID: pid_t?) throws {
     }
 }
 
+func axStringAttribute(_ element: AXUIElement, _ attribute: CFString) -> String {
+    var value: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(element, attribute, &value) == .success,
+          let value else {
+        return ""
+    }
+    return String(describing: value)
+}
+
+func axArrayAttribute(_ element: AXUIElement, _ attribute: CFString) -> [Any] {
+    var value: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(element, attribute, &value) == .success,
+          let value,
+          let array = value as? [Any] else {
+        return []
+    }
+    return array
+}
+
+func axActions(_ element: AXUIElement) -> [String] {
+    var actions: CFArray?
+    guard AXUIElementCopyActionNames(element, &actions) == .success,
+          let actions else {
+        return []
+    }
+    return (actions as! [Any]).map { String(describing: $0) }
+}
+
+func axCGPointValue(_ element: AXUIElement, _ attribute: CFString) -> CGPoint? {
+    var value: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(element, attribute, &value) == .success,
+          let value, CFGetTypeID(value) == AXValueGetTypeID() else {
+        return nil
+    }
+    var point = CGPoint.zero
+    guard AXValueGetValue(value as! AXValue, .cgPoint, &point) else {
+        return nil
+    }
+    return point
+}
+
+func axCGSizeValue(_ element: AXUIElement, _ attribute: CFString) -> CGSize? {
+    var value: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(element, attribute, &value) == .success,
+          let value, CFGetTypeID(value) == AXValueGetTypeID() else {
+        return nil
+    }
+    var size = CGSize.zero
+    guard AXValueGetValue(value as! AXValue, .cgSize, &size) else {
+        return nil
+    }
+    return size
+}
+
+func axFrame(_ element: AXUIElement) -> CGRect? {
+    guard let position = axCGPointValue(element, kAXPositionAttribute as CFString),
+          let size = axCGSizeValue(element, kAXSizeAttribute as CFString) else {
+        return nil
+    }
+    return CGRect(origin: position, size: size)
+}
+
+func axElementSummary(_ element: AXUIElement) -> String {
+    let role = axStringAttribute(element, kAXRoleAttribute as CFString)
+    let title = axStringAttribute(element, kAXTitleAttribute as CFString)
+    let description = axStringAttribute(element, kAXDescriptionAttribute as CFString)
+    let actions = axActions(element).joined(separator: ",")
+    return "role=\"\(role)\" title=\"\(title)\" description=\"\(description)\" actions=\"\(actions)\""
+}
+
+func deepestPressableElement(_ element: AXUIElement, at point: CGPoint, depth: Int = 0) -> AXUIElement? {
+    if depth > 12 {
+        return axActions(element).contains(kAXPressAction as String) ? element : nil
+    }
+
+    for child in axArrayAttribute(element, kAXChildrenAttribute as CFString).reversed() {
+        guard CFGetTypeID(child as CFTypeRef) == AXUIElementGetTypeID() else {
+            continue
+        }
+        let childElement = child as! AXUIElement
+        if let frame = axFrame(childElement), !frame.contains(point) {
+            continue
+        }
+        if let nested = deepestPressableElement(childElement, at: point, depth: depth + 1) {
+            return nested
+        }
+    }
+
+    return axActions(element).contains(kAXPressAction as String) ? element : nil
+}
+
+func showCursorMarker(at point: CGPoint, duration: Double) {
+    guard duration > 0 else {
+        return
+    }
+
+    let size: CGFloat = 28
+    let screenFrame = NSScreen.screens.first(where: { $0.frame.contains(CGPoint(x: point.x, y: $0.frame.maxY - point.y)) })?.frame ?? NSScreen.main?.frame ?? .zero
+    let origin = CGPoint(x: point.x - size / 2, y: screenFrame.maxY - point.y - size / 2)
+    let panel = NSPanel(
+        contentRect: CGRect(origin: origin, size: CGSize(width: size, height: size)),
+        styleMask: [.borderless, .nonactivatingPanel],
+        backing: .buffered,
+        defer: false
+    )
+    panel.backgroundColor = .clear
+    panel.isOpaque = false
+    panel.ignoresMouseEvents = true
+    panel.level = .statusBar
+    panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+
+    final class CursorView: NSView {
+        override func draw(_ dirtyRect: NSRect) {
+            NSColor.systemPink.withAlphaComponent(0.18).setFill()
+            NSBezierPath(ovalIn: bounds.insetBy(dx: 2, dy: 2)).fill()
+            NSColor.systemPink.setStroke()
+            let ring = NSBezierPath(ovalIn: bounds.insetBy(dx: 3, dy: 3))
+            ring.lineWidth = 3
+            ring.stroke()
+            NSColor.white.setFill()
+            NSBezierPath(ovalIn: bounds.insetBy(dx: 11, dy: 11)).fill()
+        }
+    }
+
+    panel.contentView = CursorView(frame: CGRect(origin: .zero, size: CGSize(width: size, height: size)))
+    panel.orderFrontRegardless()
+    RunLoop.current.run(until: Date(timeIntervalSinceNow: duration))
+    panel.orderOut(nil)
+}
+
+func postAccessibilityClick(_ config: Config, showCursor: Bool = true) throws {
+    guard let pid = config.pid else {
+        throw ToolError.usage("axclick requires --pid\n\n\(usage())")
+    }
+    let point = try requirePoint(config)
+    if showCursor && !config.noCursor && !config.dryRun {
+        showCursorMarker(at: point, duration: config.cursorDuration)
+    }
+
+    let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+    guard AXIsProcessTrustedWithOptions(options) else {
+        throw ToolError.runtime("Accessibility permission is required for axclick")
+    }
+
+    let app = AXUIElementCreateApplication(pid)
+    var hitElement: AXUIElement?
+    let error = AXUIElementCopyElementAtPosition(app, Float(point.x), Float(point.y), &hitElement)
+    guard error == .success, let element = hitElement else {
+        throw ToolError.runtime("No AX element for pid \(pid) at \(point); AX error \(error.rawValue)")
+    }
+
+    let target = deepestPressableElement(element, at: point) ?? element
+    if config.dryRun {
+        print("dry-run axclick pid=\(pid) point=\(point) hit={\(axElementSummary(element))} target={\(axElementSummary(target))}")
+        return
+    }
+
+    let pressError = AXUIElementPerformAction(target, kAXPressAction as CFString)
+    guard pressError == .success else {
+        throw ToolError.runtime("AXPress failed for pid \(pid) at \(point); target={\(axElementSummary(target))} AX error \(pressError.rawValue)")
+    }
+}
+
 func windowBounds(windowID: Int) throws -> CGRect {
     guard windowID >= 0 && windowID <= Int(UInt32.max) else {
         throw ToolError.usage("Invalid window ID")
@@ -212,6 +398,22 @@ func resolveWindowLocalPoint(config: Config, screenPoint: CGPoint) throws -> CGP
     )
 }
 
+func resolveWindowLocalAppKitPoint(config: Config, screenPoint: CGPoint) throws -> CGPoint {
+    if let localX = config.localX, let localY = config.localY {
+        return CGPoint(x: localX, y: localY)
+    }
+
+    guard let windowID = config.windowID else {
+        throw ToolError.usage("bgclick requires --window\n\n\(usage())")
+    }
+
+    let bounds = try windowBounds(windowID: windowID)
+    return CGPoint(
+        x: screenPoint.x - bounds.origin.x,
+        y: bounds.maxY - screenPoint.y
+    )
+}
+
 func postDirectClick(_ config: Config) throws {
     let point = try requirePoint(config)
     let button = try mouseButton(config.button)
@@ -219,11 +421,17 @@ func postDirectClick(_ config: Config) throws {
     let source = CGEventSource(stateID: .hidSystemState)
 
     if config.dryRun {
-        print("dry-run direct click point=\(point) button=\(config.button) count=\(config.count)")
+        print("dry-run direct click point=\(point) button=\(config.button) count=\(config.count) pressDuration=\(config.pressDuration) warp=\(!config.noWarp)")
         return
     }
 
     for clickIndex in 1...config.count {
+        if !config.noWarp {
+            CGWarpMouseCursorPosition(point)
+            CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+
         guard let down = CGEvent(mouseEventSource: source, mouseType: types.down, mouseCursorPosition: point, mouseButton: button),
               let up = CGEvent(mouseEventSource: source, mouseType: types.up, mouseCursorPosition: point, mouseButton: button) else {
             throw ToolError.runtime("Failed to create CGEvent")
@@ -232,6 +440,9 @@ func postDirectClick(_ config: Config) throws {
         down.setIntegerValueField(.mouseEventClickState, value: Int64(clickIndex))
         up.setIntegerValueField(.mouseEventClickState, value: Int64(clickIndex))
         down.post(tap: .cghidEventTap)
+        if config.pressDuration > 0 {
+            Thread.sleep(forTimeInterval: config.pressDuration)
+        }
         up.post(tap: .cghidEventTap)
 
         if clickIndex < config.count {
@@ -272,6 +483,7 @@ func nsEventType(for eventType: CGEventType) -> NSEvent.EventType {
 func makeBackgroundEvent(config: Config, type: CGEventType, clickState: Int) throws -> CGEvent {
     let screenPoint = try requirePoint(config)
     let localPoint = try resolveWindowLocalPoint(config: config, screenPoint: screenPoint)
+    let appKitLocalPoint = try resolveWindowLocalAppKitPoint(config: config, screenPoint: screenPoint)
     let button = try mouseButton(config.button)
     guard let pid = config.pid, let windowID = config.windowID else {
         throw ToolError.usage("bgclick requires --pid and --window\n\n\(usage())")
@@ -284,7 +496,7 @@ func makeBackgroundEvent(config: Config, type: CGEventType, clickState: Int) thr
 
     guard let nsEvent = NSEvent.mouseEvent(
         with: nsEventType(for: type),
-        location: screenPoint,
+        location: appKitLocalPoint,
         modifierFlags: flags,
         timestamp: uptime,
         windowNumber: windowID,
@@ -324,19 +536,45 @@ func postBackgroundClick(_ config: Config) throws {
     let types = eventTypes(for: button)
 
     if config.dryRun {
-        print("dry-run bgclick pid=\(pid) window=\(config.windowID ?? 0) point=\(point) local=\(local) button=\(config.button) count=\(config.count)")
+        print("dry-run bgclick pid=\(pid) window=\(config.windowID ?? 0) point=\(point) local=\(local) button=\(config.button) count=\(config.count) pressDuration=\(config.pressDuration)")
         return
+    }
+
+    if !config.noCursor {
+        showCursorMarker(at: point, duration: config.cursorDuration)
     }
 
     for clickIndex in 1...config.count {
         let down = try makeBackgroundEvent(config: eventConfig, type: types.down, clickState: clickIndex)
         let up = try makeBackgroundEvent(config: eventConfig, type: types.up, clickState: clickIndex)
         down.postToPid(pid)
+        if config.pressDuration > 0 {
+            Thread.sleep(forTimeInterval: config.pressDuration)
+        }
         up.postToPid(pid)
 
         if clickIndex < config.count {
             Thread.sleep(forTimeInterval: config.interval)
         }
+    }
+}
+
+func postSmartClick(_ config: Config) throws {
+    let point = try requirePoint(config)
+    if config.dryRun {
+        try postAccessibilityClick(config, showCursor: false)
+        try postBackgroundClick(config)
+        return
+    }
+
+    if !config.noCursor {
+        showCursorMarker(at: point, duration: config.cursorDuration)
+    }
+
+    do {
+        try postAccessibilityClick(config, showCursor: false)
+    } catch {
+        try postBackgroundClick(config)
     }
 }
 
@@ -355,6 +593,10 @@ do {
         try postDirectClick(config)
     case "bgclick":
         try postBackgroundClick(config)
+    case "axclick":
+        try postAccessibilityClick(config)
+    case "smartclick":
+        try postSmartClick(config)
     default:
         throw ToolError.usage("Unknown command: \(config.command)\n\n\(usage())")
     }
