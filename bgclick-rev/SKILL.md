@@ -17,6 +17,7 @@ swift -module-cache-path /tmp/bgclick-swift-module-cache scripts/macos-click.swi
 swift -module-cache-path /tmp/bgclick-swift-module-cache scripts/macos-click.swift click --x 500 --y 300 --button right --count 2
 swift -module-cache-path /tmp/bgclick-swift-module-cache scripts/macos-click.swift bgclick --pid 1234 --window 56789 --x 500 --y 300
 swift -module-cache-path /tmp/bgclick-swift-module-cache scripts/macos-click.swift axclick --pid 1234 --x 500 --y 300
+swift -module-cache-path /tmp/bgclick-swift-module-cache scripts/macos-click.swift smartclick --pid 1234 --window 56789 --x 500 --y 300
 ```
 
 Coordinate convention: pass global macOS screen coordinates as used by CoreGraphics mouse events. For normal visible-screen clicks, use the `click` command first. Use `bgclick` only when a target PID and `CGWindowID` are known. `bgclick` automatically converts the screen point to a window-local point from the target window bounds; pass `--local-x/--local-y` only when you need to override that computed point.
@@ -25,6 +26,9 @@ If `bgclick` posts successfully but the target app does not respond, try `axclic
 Some Chromium/CEF apps ignore `CGEvent.postToPid` background events but expose an
 Accessibility action for the element under the requested point. `axclick` requires
 Accessibility permission for the helper process that runs the Swift script.
+If you want a Codex computer-use style background click flow, use `smartclick`.
+It shows a short-lived cursor marker at the target point, tries `axclick` first,
+and falls back to `bgclick` for apps that do not expose a pressable AX element.
 
 ## Direct Screen Clicks
 
@@ -65,6 +69,14 @@ Run:
 swift -module-cache-path /tmp/bgclick-swift-module-cache scripts/macos-click.swift bgclick --pid <pid> --window <cg-window-id> --x <screen-x> --y <screen-y>
 ```
 
+Useful flags:
+
+```bash
+swift -module-cache-path /tmp/bgclick-swift-module-cache scripts/macos-click.swift bgclick --pid <pid> --window <cg-window-id> --x <screen-x> --y <screen-y> --press-duration 0.08
+swift -module-cache-path /tmp/bgclick-swift-module-cache scripts/macos-click.swift bgclick --pid <pid> --window <cg-window-id> --x <screen-x> --y <screen-y> --no-background-flag
+swift -module-cache-path /tmp/bgclick-swift-module-cache scripts/macos-click.swift bgclick --pid <pid> --window <cg-window-id> --x <screen-x> --y <screen-y> --no-cursor
+```
+
 The implementation follows the public-API pattern:
 
 - Create an `NSEvent.mouseEvent(...)`.
@@ -87,10 +99,25 @@ swift -module-cache-path /tmp/bgclick-swift-module-cache scripts/macos-click.swi
 ```
 
 `axclick` uses Accessibility hit-testing in the target process and performs
-`AXPress` on the element at the point. It is a pragmatic fallback for apps that
-ignore background `CGEvent.postToPid` clicks. If macOS reports that Accessibility
-permission is required, grant permission to the terminal, host app, or Swift
-helper process shown in System Settings, then rerun the command.
+`AXPress` on the deepest pressable AX element at the point when one is exposed.
+It is a pragmatic fallback for apps that ignore background `CGEvent.postToPid`
+clicks. If macOS reports that Accessibility permission is required, grant
+permission to the terminal, host app, or Swift helper process shown in System
+Settings, then rerun the command.
+
+## Smart Background Clicks
+
+Run:
+
+```bash
+swift -module-cache-path /tmp/bgclick-swift-module-cache scripts/macos-click.swift smartclick --pid <pid> --window <cg-window-id> --x <screen-x> --y <screen-y>
+```
+
+`smartclick` is the closest match to a Codex computer-use style background click:
+it shows a small visible cursor marker, tries an AX-based click first, and then
+falls back to the lower-level `bgclick` event path. Use `--no-cursor` if you want
+the click to be invisible, and `--dry-run` to inspect how the tool would resolve
+the target before sending any real input.
 
 ## Reverse Engineering Workflow
 
