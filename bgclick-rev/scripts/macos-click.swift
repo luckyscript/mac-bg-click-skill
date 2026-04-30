@@ -4,11 +4,13 @@ import AppKit
 import ApplicationServices
 import CoreGraphics
 import Foundation
+import ScreenCaptureKit
 
 struct Config {
     var command = ""
     var x: Double?
     var y: Double?
+    var outputPath: String?
     var localX: Double?
     var localY: Double?
     var pid: pid_t?
@@ -42,6 +44,7 @@ func usage() -> String {
 
     Commands:
       windows [--pid PID]
+      windowshot --window WINDOW_ID --output PATH [--dry-run]
       click   --x X --y Y [--button left|right|other] [--count N] [--interval SEC] [--press-duration SEC] [--dry-run] [--no-warp]
       bgclick --pid PID --window WINDOW_ID --x X --y Y [--local-x X --local-y Y] [--button left|right|other] [--count N] [--interval SEC] [--press-duration SEC] [--dry-run] [--no-background-flag] [--no-cursor]
       axclick --pid PID --x X --y Y [--dry-run] [--no-cursor]
@@ -49,6 +52,7 @@ func usage() -> String {
 
     Notes:
       - Coordinates are global CoreGraphics screen coordinates.
+      - windowshot captures a specific on-screen window to a PNG without fronting it.
       - click posts to .cghidEventTap.
       - bgclick posts to the target PID and auto-computes window-local coordinates
         from WINDOW_ID bounds unless --local-x/--local-y are provided.
@@ -86,6 +90,8 @@ func parseArgs(_ args: [String]) throws -> Config {
             config.x = Double(try requireValue(key))
         case "--y":
             config.y = Double(try requireValue(key))
+        case "--output":
+            config.outputPath = try requireValue(key)
         case "--local-x":
             config.localX = Double(try requireValue(key))
         case "--local-y":
@@ -196,6 +202,88 @@ func listWindows(pid filterPID: pid_t?) throws {
 
         print("pid=\(ownerPID) window=\(number) layer=\(layer) bounds=\(bounds) owner=\"\(owner)\" title=\"\(title)\"")
     }
+}
+
+func requireOutputPath(_ config: Config) throws -> String {
+    guard let outputPath = config.outputPath, !outputPath.isEmpty else {
+        throw ToolError.usage("Missing --output\n\n\(usage())")
+    }
+    return outputPath
+}
+
+func writePNG(_ image: CGImage, to outputPath: String) throws {
+    let rep = NSBitmapImageRep(cgImage: image)
+    guard let data = rep.representation(using: .png, properties: [:]) else {
+        throw ToolError.runtime("Failed to encode PNG data")
+    }
+    let url = URL(fileURLWithPath: outputPath)
+    try data.write(to: url)
+}
+
+@available(macOS 14.0, *)
+func captureWindowImageAsync(windowID: Int) async throws -> CGImage {
+    let bounds = try windowBounds(windowID: windowID)
+    let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+    guard let window = content.windows.first(where: { Int($0.windowID) == windowID }) else {
+        throw ToolError.runtime("Window \(windowID) was not found in ScreenCaptureKit shareable content")
+    }
+
+    let filter = SCContentFilter(desktopIndependentWindow: window)
+    let config = SCStreamConfiguration()
+    config.width = max(Int(bounds.width.rounded()), 1)
+    config.height = max(Int(bounds.height.rounded()), 1)
+    config.showsCursor = false
+
+    return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+}
+
+func captureWindowImage(windowID: Int) throws -> CGImage {
+    guard #available(macOS 14.0, *) else {
+        throw ToolError.runtime("windowshot requires macOS 14 or newer")
+    }
+
+    let bounds = try windowBounds(windowID: windowID)
+    if bounds.isEmpty {
+        throw ToolError.runtime("Window \(windowID) has empty bounds")
+    }
+
+    let group = DispatchGroup()
+    group.enter()
+    var result: Result<CGImage, Error>?
+    Task {
+        defer { group.leave() }
+        do {
+            result = .success(try await captureWindowImageAsync(windowID: windowID))
+        } catch {
+            result = .failure(error)
+        }
+    }
+    group.wait()
+
+    switch result {
+    case .success(let image):
+        return image
+    case .failure(let error):
+        throw ToolError.runtime("Failed to capture window \(windowID). Check Screen Recording permission and that the window is still on screen. Underlying error: \(error)")
+    case nil:
+        throw ToolError.runtime("Failed to capture window \(windowID) for an unknown reason")
+    }
+}
+
+func captureWindowShot(_ config: Config) throws {
+    guard let windowID = config.windowID else {
+        throw ToolError.usage("windowshot requires --window\n\n\(usage())")
+    }
+    let outputPath = try requireOutputPath(config)
+    if config.dryRun {
+        let bounds = try windowBounds(windowID: windowID)
+        print("dry-run windowshot window=\(windowID) bounds=\(bounds) output=\"\(outputPath)\"")
+        return
+    }
+
+    let image = try captureWindowImage(windowID: windowID)
+    try writePNG(image, to: outputPath)
+    print("saved windowshot window=\(windowID) output=\"\(outputPath)\"")
 }
 
 func axStringAttribute(_ element: AXUIElement, _ attribute: CFString) -> String {
@@ -589,6 +677,8 @@ do {
     switch config.command {
     case "windows":
         try listWindows(pid: config.pid)
+    case "windowshot":
+        try captureWindowShot(config)
     case "click":
         try postDirectClick(config)
     case "bgclick":

@@ -13,6 +13,7 @@ Use `scripts/macos-click.swift` from this skill directory. In sandboxed agents, 
 
 ```bash
 swift -module-cache-path /tmp/bgclick-swift-module-cache scripts/macos-click.swift windows
+swift -module-cache-path /tmp/bgclick-swift-module-cache scripts/macos-click.swift windowshot --window 56789 --output /tmp/window.png
 swift -module-cache-path /tmp/bgclick-swift-module-cache scripts/macos-click.swift click --x 500 --y 300
 swift -module-cache-path /tmp/bgclick-swift-module-cache scripts/macos-click.swift click --x 500 --y 300 --button right --count 2
 swift -module-cache-path /tmp/bgclick-swift-module-cache scripts/macos-click.swift bgclick --pid 1234 --window 56789 --x 500 --y 300
@@ -29,6 +30,9 @@ Accessibility permission for the helper process that runs the Swift script.
 If you want a Codex computer-use style background click flow, use `smartclick`.
 It shows a short-lived cursor marker at the target point, tries `axclick` first,
 and falls back to `bgclick` for apps that do not expose a pressable AX element.
+If you need to inspect a background window without interrupting the user, use
+`windowshot`. It captures a specific on-screen window to a PNG without bringing
+that window to the front.
 
 ## Direct Screen Clicks
 
@@ -60,6 +64,20 @@ swift -module-cache-path /tmp/bgclick-swift-module-cache scripts/macos-click.swi
 ```
 
 Use the printed `pid`, `window`, `bounds`, and `owner` values to choose a background-click target.
+
+## Background Window Screenshots
+
+Run:
+
+```bash
+swift -module-cache-path /tmp/bgclick-swift-module-cache scripts/macos-click.swift windowshot --window <cg-window-id> --output /tmp/window.png
+```
+
+`windowshot` captures the target window directly with ScreenCaptureKit and writes
+the result to a PNG file. This is useful when you want to verify a background
+window's UI state without fronting it and without disturbing the user's active
+workflow. The target window still needs to be on screen, and the host app needs
+Screen Recording permission.
 
 ## Background PID Clicks
 
